@@ -11,6 +11,13 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+### Changed
+
+- Release workflow: both macOS binaries are built by one job, the Intel one cross-compiled on
+  the Apple Silicon runner, with `lipo -archs` checking each binary's processor. GitHub's macOS
+  runners are scarce: for v0.8.0 the second macOS job waited 15 minutes, was dropped, and held
+  the whole release back.
+
 ## [0.8.0] - 2026-12-07
 
 ### Added

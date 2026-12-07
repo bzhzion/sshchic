@@ -67,8 +67,12 @@ jobs:
         include:
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl,  name: linux-x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-aarch64 }
-          - { os: macos-latest,     target: aarch64-apple-darwin,       name: macos-aarch64 }
-          - { os: macos-latest,     target: x86_64-apple-darwin,        name: macos-x86_64 }
+          # Both macOS binaries come from ONE job: the Intel one is cross-compiled on the Apple
+          # Silicon runner. GitHub's macOS runners are the scarce ones; on 2026-12-07 a second
+          # macOS job waited 15 minutes and was then dropped ("not acquired by Runner of type
+          # hosted"), which held the whole v0.8.0 release back.
+          - { os: macos-latest,     target: aarch64-apple-darwin,       name: macos-aarch64,
+              extra_target: x86_64-apple-darwin, extra_name: macos-x86_64 }
           - { os: windows-latest,   target: x86_64-pc-windows-msvc,     name: windows-x86_64 }
           - { os: windows-latest,   target: aarch64-pc-windows-msvc,    name: windows-aarch64 }
     steps:
@@ -78,7 +82,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.extra_target && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
 
       - name: Install musl tools
         if: runner.os == 'Linux'
@@ -103,6 +107,23 @@ jobs:
 
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Build the second target of this runner
+        if: matrix.extra_target
+        run: cargo build --release --locked --target ${{ matrix.extra_target }}
+
+      # The Intel binary cannot be run on the Apple Silicon runner without Rosetta, so its
+      # architecture is checked instead: a build that silently produced arm64 twice would
+      # otherwise ship as the Intel download.
+      - name: Check the macOS binaries are for the right processors
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          A=$(lipo -archs target/aarch64-apple-darwin/release/sshchic)
+          X=$(lipo -archs target/x86_64-apple-darwin/release/sshchic)
+          echo "aarch64-apple-darwin: $A"
+          echo "x86_64-apple-darwin: $X"
+          [ "$A" = "arm64" ] && [ "$X" = "x86_64" ]
 
       - name: Check the binary reports the tag version
         if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
@@ -167,22 +188,35 @@ jobs:
 
       - name: Package
         shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          NAME: ${{ matrix.name }}
+          EXTRA_TARGET: ${{ matrix.extra_target }}
+          EXTRA_NAME: ${{ matrix.extra_name }}
         run: |
           set -euo pipefail
-          DIR="sshchic-${{ needs.version.outputs.version }}-${{ matrix.name }}"
-          mkdir "$DIR"
-          cp README.md LICENSE.md CHANGELOG.md PRIVACY.md "$DIR/"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "target/${{ matrix.target }}/release/sshchic.exe" "$DIR/"
-            # Files at the root of the zip, no versioned folder: the winget manifest names the
-            # path of sshchic.exe inside the archive, and `wingetcreate update` keeps that path
-            # from one version to the next. A folder carrying the version would break every
-            # automatic update.
-            (cd "$DIR" && 7z a "../$DIR.zip" ./* > /dev/null)
-            7z l -slt "$DIR.zip" | tr -d '\r' | grep -qx 'Path = sshchic.exe' || { echo "::error::sshchic.exe is not at the root of $DIR.zip"; exit 1; }
-          else
-            cp "target/${{ matrix.target }}/release/sshchic" "$DIR/"
-            tar czf "$DIR.tar.gz" "$DIR"
+          package() {
+            local target=$1 name=$2
+            local DIR="sshchic-$VERSION-$name"
+            mkdir "$DIR"
+            cp README.md LICENSE.md CHANGELOG.md PRIVACY.md "$DIR/"
+            if [ "${{ runner.os }}" = "Windows" ]; then
+              cp "target/$target/release/sshchic.exe" "$DIR/"
+              # Files at the root of the zip, no versioned folder: the winget manifest names
+              # the path of sshchic.exe inside the archive, and `wingetcreate update` keeps that
+              # path from one version to the next. A folder carrying the version would break
+              # every automatic update.
+              (cd "$DIR" && 7z a "../$DIR.zip" ./* > /dev/null)
+              7z l -slt "$DIR.zip" | tr -d '\r' | grep -qx 'Path = sshchic.exe' || { echo "::error::sshchic.exe is not at the root of $DIR.zip"; exit 1; }
+            else
+              cp "target/$target/release/sshchic" "$DIR/"
+              tar czf "$DIR.tar.gz" "$DIR"
+            fi
+          }
+          package "$TARGET" "$NAME"
+          if [ -n "$EXTRA_TARGET" ]; then
+            package "$EXTRA_TARGET" "$EXTRA_NAME"
           fi
 
       - uses: actions/upload-artifact@v4
