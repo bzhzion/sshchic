@@ -11,6 +11,8 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-07
+
 ### Added
 
 - Linux packages: `apt install sshchic` from apt.breizhzion.com (amd64 and arm64) and
