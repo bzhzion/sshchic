@@ -11,6 +11,8 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
 ### Added
 
 - Post-quantum hybrid keys: `--type mldsa44-ed25519` (or `--pq`) generates
