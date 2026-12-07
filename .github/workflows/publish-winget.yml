@@ -1,0 +1,191 @@
+name: Publish to winget
+
+# Updates Breizhzion.SSHChic in microsoft/winget-pkgs for a version already released.
+#
+# Manual for now, on purpose: `wingetcreate update` cannot create a package, so the first
+# submission is made by hand, and until it is merged upstream there is nothing to update. Once it
+# is, release.yml gets a `winget` job that calls this file on every pushed version tag.
+#
+# The package is a portable zip (no installer): winget unpacks it and puts `sshchic` on the PATH.
+# The URLs are the versioned copies on dl.breizhzion.com, which are never overwritten. Their
+# domain matches the publisher, and their hash is compared with the release asset before
+# anything is generated, since a manifest pins it.
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version to publish'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run: generate the manifest, open NO pull request'
+        required: false
+        type: boolean
+        default: false
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to publish (e.g. 0.7.1). A GitHub Release must already exist for it.'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run: generate the manifest, open NO pull request'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  winget:
+    name: Update the Breizhzion.SSHChic manifest
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      # Schema of the submitted manifests. winget's validator only refuses a higher MAJOR version
+      # than its own, so wingetcreate 1.12 accepts it.
+      MANIFEST_VERSION: 1.28.0
+
+    steps:
+      - name: Preflight
+        shell: pwsh
+        env:
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_PAT) -or $env:WINGET_PAT -eq "-") {
+            Write-Host "::error title=Not configured::WINGET_PAT is missing or is a placeholder."
+            exit 1
+          }
+          $url = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/b/Breizhzion/SSHChic"
+          try {
+            Invoke-RestMethod -Uri $url -Headers @{
+              Authorization = "Bearer $env:WINGET_PAT"
+              Accept        = "application/vnd.github+json"
+              "User-Agent"  = "sshchic-ci"
+            } | Out-Null
+          } catch {
+            Write-Host "::error title=Package not published yet::Breizhzion.SSHChic does not exist in microsoft/winget-pkgs, so there is nothing for 'wingetcreate update' to update. The first submission is made by hand; re-run this once it is merged."
+            exit 1
+          }
+          Write-Host "Breizhzion.SSHChic is present upstream. Proceeding."
+
+      # The versioned copy must be byte for byte the release asset: the manifest pins its hash,
+      # and a copy that differs would fail every installation.
+      - name: Check the versioned copies against the release
+        id: urls
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          $tag = "v$($env:VERSION)"
+          $dir = Join-Path $env:RUNNER_TEMP "assets"
+          gh release download $tag --repo ${{ github.repository }} --pattern "sshchic-$($env:VERSION)-windows-*.zip" --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "Cannot download the Windows archives of $tag" }
+          foreach ($pair in @(@("x64", "x86_64"), @("arm64", "aarch64"))) {
+            $key = $pair[0]; $name = $pair[1]
+            $asset = Join-Path $dir "sshchic-$($env:VERSION)-windows-$name.zip"
+            $url = "https://dl.breizhzion.com/sshchic/sshchic-windows-$key-$($env:VERSION).zip"
+            $copy = Join-Path $env:RUNNER_TEMP "copy-$key.zip"
+            Invoke-WebRequest -Uri $url -OutFile $copy -UserAgent "sshchic-ci"
+            $want = (Get-FileHash $asset).Hash
+            $got = (Get-FileHash $copy).Hash
+            if ($want -ne $got) { throw "$url is not the release asset ($got, expected $want)" }
+            Write-Host "OK $url $got"
+            "$key=$url" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: wingetcreate update
+        id: manifest
+        shell: pwsh
+        env:
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          # Blocking: a fork behind microsoft/winget-pkgs makes wingetcreate fail later with a
+          # message that does not name the cause.
+          try {
+            $sync = Invoke-RestMethod -Method Post `
+              -Uri "https://api.github.com/repos/painteau/winget-pkgs/merge-upstream" `
+              -Headers @{ Authorization = "Bearer $env:WINGET_PAT"; Accept = "application/vnd.github+json" } `
+              -Body (@{ branch = "master" } | ConvertTo-Json) `
+              -ContentType "application/json"
+            Write-Host "winget-pkgs fork synced: $($sync.message)"
+          } catch {
+            $code = $_.Exception.Response.StatusCode.value__
+            Write-Host "::error title=winget-pkgs fork not synced::HTTP $code. The fork cannot be fast-forwarded and must be reset by hand. Detail: $_"
+            exit 1
+          }
+
+          Invoke-WebRequest -Uri "https://aka.ms/wingetcreate/latest" -OutFile "wingetcreate.exe"
+
+          # Architectures stated, not detected: detection failing gives a wrong manifest, not an
+          # error.
+          $folder = Join-Path $env:RUNNER_TEMP "winget-manifest"
+          .\wingetcreate.exe update Breizhzion.SSHChic `
+            --version $env:VERSION `
+            --urls "${{ steps.urls.outputs.x64 }}|x64" "${{ steps.urls.outputs.arm64 }}|arm64" `
+            --token $env:WINGET_PAT `
+            --out $folder
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::wingetcreate update failed (rc=$LASTEXITCODE)"; exit 1 }
+
+          # Only the ManifestVersion FIELD is raised, not the yaml-language-server header: the
+          # validation built into wingetcreate compares that header with its own 1.12 schema.
+          # `submit` rebuilds the headers from the field.
+          $files = Get-ChildItem -Path $folder -Recurse -Filter "*.yaml"
+          if ($files.Count -ne 3) { Write-Host "::error::3 manifests expected, $($files.Count) generated"; exit 1 }
+          foreach ($f in $files) {
+            $text = Get-Content $f.FullName -Raw
+            $text = $text -replace '(?m)^ManifestVersion: .*$', "ManifestVersion: $env:MANIFEST_VERSION"
+            if ($text -notmatch "(?m)^ManifestVersion: $([regex]::Escape($env:MANIFEST_VERSION))\s*$") {
+              Write-Host "::error::ManifestVersion not raised in $($f.Name)"; exit 1
+            }
+            Set-Content -Path $f.FullName -Value $text -NoNewline
+            Write-Host "=== $($f.Name) ==="
+            Get-Content $f.FullName
+          }
+          "folder=$($files[0].DirectoryName)" >> $env:GITHUB_OUTPUT
+
+      - name: Validation tools
+        shell: pwsh
+        run: python -m pip install --quiet --disable-pip-version-check pyyaml jsonschema
+
+      - name: Manifests match the official schema
+        shell: python
+        env:
+          FOLDER: ${{ steps.manifest.outputs.folder }}
+        run: |
+          import json, os, pathlib, urllib.request
+          import jsonschema, yaml
+          version = os.environ["MANIFEST_VERSION"]
+          base = ("https://raw.githubusercontent.com/microsoft/winget-cli/master/schemas/JSON/"
+                  f"manifests/v{version}/manifest.{{}}.{version}.json")
+          for f in sorted(pathlib.Path(os.environ["FOLDER"]).glob("*.yaml")):
+              doc = yaml.safe_load(f.read_text(encoding="utf-8"))
+              doc = {k: (str(v) if k == "ReleaseDate" else v) for k, v in doc.items()}
+              schema = json.load(urllib.request.urlopen(base.format(doc["ManifestType"])))
+              jsonschema.validate(doc, schema)
+              print(f"{f.name}: matches schema {version}")
+
+      - name: Submit
+        if: inputs.dry_run != true
+        shell: pwsh
+        env:
+          WINGET_PAT: ${{ secrets.WINGET_PAT }}
+          VERSION: ${{ inputs.version }}
+          FOLDER: ${{ steps.manifest.outputs.folder }}
+        run: |
+          .\wingetcreate.exe submit `
+            --prtitle "New version: Breizhzion.SSHChic version $env:VERSION" `
+            --token $env:WINGET_PAT `
+            --no-open `
+            $env:FOLDER
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::wingetcreate submit failed (rc=$LASTEXITCODE)"; exit 1 }
+
+      - name: Dry run
+        if: inputs.dry_run == true
+        shell: pwsh
+        run: |
+          Write-Host "DRY RUN: manifests generated and validated, no pull request opened."

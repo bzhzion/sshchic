@@ -2,6 +2,14 @@ name: Release
 
 # Publishes binaries on a vX.Y.Z tag, and only then. The version comes from the tag: Cargo.toml
 # keeps 0.0.0 in git and is patched here before building.
+#
+# Where a release goes:
+#   - GitHub Releases: every archive, the .deb packages and SHA256SUMS;
+#   - dl.breizhzion.com (shared R2 bucket breizhzion-releases, prefix sshchic/): the Windows and
+#     macOS archives under a fixed name, a versioned copy of the Windows archives for winget,
+#     and latest.json;
+#   - apt.breizhzion.com and pacman.breizhzion.com, through restricted keys that can publish
+#     the sshchic package and nothing else.
 
 on:
   push:
@@ -13,7 +21,9 @@ on:
         required: true
         type: string
 
-# One release run at a time: two overlapping runs would race on the same GitHub release.
+# One release run at a time: two overlapping runs would race on the same GitHub release, and an
+# older run finishing last would put the previous version back under the fixed names and in
+# latest.json. Queued, never cancelled: cancelling would cut a release mid-publication.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -52,13 +62,15 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
+        # Linux builds are static (musl): one binary that runs on any distribution, whatever its
+        # C library version. A glibc build from ubuntu-latest would refuse to start on Debian 12.
         include:
-          - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu,  name: linux-x86_64 }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, name: linux-aarch64 }
-          - { os: macos-latest,     target: aarch64-apple-darwin,      name: macos-aarch64 }
-          - { os: macos-latest,     target: x86_64-apple-darwin,       name: macos-x86_64 }
-          - { os: windows-latest,   target: x86_64-pc-windows-msvc,    name: windows-x86_64 }
-          - { os: windows-latest,   target: aarch64-pc-windows-msvc,   name: windows-aarch64 }
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl,  name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: linux-aarch64 }
+          - { os: macos-latest,     target: aarch64-apple-darwin,       name: macos-aarch64 }
+          - { os: macos-latest,     target: x86_64-apple-darwin,        name: macos-x86_64 }
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc,     name: windows-x86_64 }
+          - { os: windows-latest,   target: aarch64-pc-windows-msvc,    name: windows-aarch64 }
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,6 +79,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Install musl tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
 
       - name: Patch version from the tag
         shell: bash
@@ -89,7 +105,7 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Check the binary reports the tag version
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -99,13 +115,63 @@ jobs:
           echo "$OUT"
           [ "$OUT" = "sshchic $VERSION" ]
 
+      # A static binary is the reason for the musl target, so it is checked rather than assumed:
+      # a dynamically linked one would still run here and fail on an older distribution.
+      - name: Check the Linux binary is static
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          F="target/${{ matrix.target }}/release/sshchic"
+          file "$F"
+          file "$F" | grep -Eq 'static(-pie)? linked'
+
+      # Whether we can sign at all, said once and loudly: an unsigned binary looks exactly like a
+      # signed one until a user's machine warns about it.
+      - name: Can we sign?
+        id: signing
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          HAVE: ${{ secrets.AZURE_CLIENT_SECRET != '' }}
+        run: |
+          echo "enabled=$HAVE" >> "$GITHUB_OUTPUT"
+          if [ "$HAVE" != "true" ]; then
+            echo "::warning title=Unsigned release::AZURE_CLIENT_SECRET is not set, so sshchic.exe is NOT signed."
+          fi
+
+      - name: Sign the Windows executable
+        if: runner.os == 'Windows' && steps.signing.outputs.enabled == 'true'
+        uses: azure/trusted-signing-action@v0
+        with:
+          azure-tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          azure-client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          azure-client-secret: ${{ secrets.AZURE_CLIENT_SECRET }}
+          endpoint: https://weu.codesigning.azure.net/
+          trusted-signing-account-name: breizhzion-signing
+          certificate-profile-name: breizhzion-public
+          files-folder: target/${{ matrix.target }}/release
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      # A signature that did not attach is invisible: checked here, while it can still fail the
+      # build.
+      - name: Verify the signature attached
+        if: runner.os == 'Windows' && steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $s = Get-AuthenticodeSignature "target/${{ matrix.target }}/release/sshchic.exe"
+          "sshchic.exe: $($s.Status)"
+          if ($s.Status -ne "Valid") { throw "sshchic.exe is not validly signed" }
+
       - name: Package
         shell: bash
         run: |
           set -euo pipefail
           DIR="sshchic-${{ needs.version.outputs.version }}-${{ matrix.name }}"
           mkdir "$DIR"
-          cp README.md LICENSE.md CHANGELOG.md "$DIR/"
+          cp README.md LICENSE.md CHANGELOG.md PRIVACY.md "$DIR/"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${{ matrix.target }}/release/sshchic.exe" "$DIR/"
             7z a "$DIR.zip" "$DIR" > /dev/null
@@ -155,11 +221,45 @@ jobs:
             exit 1
           fi
 
+      # One Debian package per architecture, from the static binaries built above rather than a
+      # second compilation. Versioning for Linux is delegated to the apt repository, whose pool
+      # keeps every version and whose index pins each SHA256: no versioned copy on R2.
+      - name: Build the Debian packages
+        env:
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for PAIR in amd64:x86_64 arm64:aarch64; do
+            ARCH="${PAIR%%:*}"
+            NAME="${PAIR##*:}"
+            tar xzf "dist/sshchic-$V-linux-$NAME.tar.gz" -C "$RUNNER_TEMP"
+            ROOT="$RUNNER_TEMP/pkgroot-$ARCH"
+            mkdir -p "$ROOT/DEBIAN" "$ROOT/usr/bin" "$ROOT/usr/share/doc/sshchic"
+            install -m 755 "$RUNNER_TEMP/sshchic-$V-linux-$NAME/sshchic" "$ROOT/usr/bin/sshchic"
+            install -m 644 LICENSE.md "$ROOT/usr/share/doc/sshchic/copyright"
+            cat > "$ROOT/DEBIAN/control" <<EOF
+          Package: sshchic
+          Version: $V
+          Section: net
+          Priority: optional
+          Architecture: $ARCH
+          Maintainer: BREIZHZION <contact@breizhzion.com>
+          Homepage: https://github.com/bzhzion/sshchic
+          Description: Vanity SSH keys, classic or post-quantum hybrid
+           SSHChic draws SSH keys until the public key or its fingerprint matches a
+           regular expression. It writes Ed25519 keys, and ssh-mldsa44-ed25519 hybrid
+           post-quantum keys usable with OpenSSH 10.6 or later.
+          EOF
+            dpkg-deb --build --root-owner-group "$ROOT" "dist/sshchic_${V}_${ARCH}.deb"
+            dpkg-deb --info "dist/sshchic_${V}_${ARCH}.deb" | grep -q "Architecture: $ARCH"
+          done
+          ls -la dist
+
       - name: Checksums
         run: |
           set -euo pipefail
           cd dist
-          sha256sum sshchic-* > SHA256SUMS
+          sha256sum sshchic* > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create or update the release
@@ -174,3 +274,111 @@ jobs:
           else
             gh release create "$TAG" dist/* --title "SSHChic $TAG" --notes-file notes.md --verify-tag
           fi
+
+      # dl.breizhzion.com, through the S3 API and a token restricted to the releases bucket:
+      # per-bucket R2 permissions only exist over S3, and this repository being public, it must
+      # not hold a credential able to write anywhere else.
+      #   - fixed name, overwritten each release: links on sites and in mails;
+      #   - versioned copy, never overwritten: what winget pins, by SHA256, per version. An
+      #     overwritten object would break the hash of every version already accepted.
+      - name: Publish to dl.breizhzion.com
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for n in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY R2; do
+            v="${!n:-}"
+            if [ -z "$v" ] || [ "$v" = "-" ] || [ "$v" = "https://.r2.cloudflarestorage.com" ]; then
+              echo "::error::$n is missing or a placeholder"
+              exit 1
+            fi
+          done
+          send() {
+            aws s3 cp "$1" "s3://breizhzion-releases/sshchic/$2" --endpoint-url "$R2" --content-type "$3" --only-show-errors
+          }
+          for PAIR in x64:x86_64 arm64:aarch64; do
+            KEY="${PAIR%%:*}"
+            NAME="${PAIR##*:}"
+            SRC="dist/sshchic-$V-windows-$NAME.zip"
+            send "$SRC" "sshchic-windows-$KEY.zip" application/zip
+            send "$SRC" "sshchic-windows-$KEY-$V.zip" application/zip
+            send "dist/sshchic-$V-macos-$NAME.tar.gz" "sshchic-macos-$KEY.tar.gz" application/gzip
+          done
+
+      # Rebuilt from scratch, never merged with the previous one: a merge keeps keys from an
+      # abandoned naming forever, which has already happened elsewhere.
+      - name: Build latest.json
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: python
+        run: |
+          import json, os
+          base = "https://dl.breizhzion.com/sshchic"
+          v = os.environ["VERSION"]
+          f = {}
+          for key in ("x64", "arm64"):
+              f[f"windows_{key}"] = {
+                  "url": f"{base}/sshchic-windows-{key}.zip",
+                  "versioned_url": f"{base}/sshchic-windows-{key}-{v}.zip",
+                  "version": v,
+              }
+              f[f"macos_{key}"] = {"url": f"{base}/sshchic-macos-{key}.tar.gz", "version": v}
+          f["linux_apt"] = {"url": "https://apt.breizhzion.com", "version": v}
+          f["linux_pacman"] = {"url": "https://pacman.breizhzion.com", "version": v}
+          data = {"version": v, "tag": f"v{v}", "files": f}
+          with open("latest.json", "w") as out:
+              json.dump(data, out, indent=2)
+          print(json.dumps(data, indent=2))
+
+      - name: Push latest.json
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+        run: |
+          set -euo pipefail
+          aws s3 cp latest.json "s3://breizhzion-releases/sshchic/latest.json" --endpoint-url "$R2" --content-type application/json --only-show-errors
+
+      # Checked over public HTTP, not S3: what users and winget get is what counts. The versioned
+      # copy must be byte for byte the release asset, since winget pins its hash.
+      - name: Check what dl.breizhzion.com serves
+        env:
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          for PAIR in x64:x86_64 arm64:aarch64; do
+            KEY="${PAIR%%:*}"
+            NAME="${PAIR##*:}"
+            WANT=$(sha256sum "dist/sshchic-$V-windows-$NAME.zip" | cut -d' ' -f1)
+            for OBJ in "sshchic-windows-$KEY-$V.zip" "sshchic-windows-$KEY.zip"; do
+              GOT=$(curl -fsSL -A sshchic-release "https://dl.breizhzion.com/sshchic/$OBJ?nocache=$GITHUB_RUN_ID" | sha256sum | cut -d' ' -f1)
+              [ "$GOT" = "$WANT" ] || { echo "::error::$OBJ served with hash $GOT, expected $WANT"; exit 1; }
+              echo "OK $OBJ"
+            done
+          done
+          curl -fsSL -A sshchic-release "https://dl.breizhzion.com/sshchic/latest.json?nocache=$GITHUB_RUN_ID" \
+            | python3 -c "import json,sys,os; d=json.load(sys.stdin); assert d['version'] == os.environ['V'], d['version']; print('OK latest.json', d['version'])"
+
+  # apt and pacman through the reusable workflows shared by the estate's desktop tools. Each uses
+  # a key restricted on the server by a forced command that only accepts a package named
+  # sshchic (apt) or sshchic-bin (pacman). `secrets: inherit` is required: a called workflow
+  # gets no secret otherwise.
+  apt:
+    needs: [version, publish]
+    uses: bzhzion/workflows-public/.github/workflows/publish-apt.yml@main
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+    secrets: inherit
+
+  pacman:
+    needs: [version, publish]
+    uses: bzhzion/workflows-public/.github/workflows/publish-pacman.yml@main
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+      produit: sshchic
+    secrets: inherit

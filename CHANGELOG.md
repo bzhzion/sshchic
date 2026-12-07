@@ -11,6 +11,20 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+### Added
+
+- Linux packages: `apt install sshchic` from apt.breizhzion.com (amd64 and arm64) and
+  `pacman -S sshchic-bin` from pacman.breizhzion.com (x86_64), published at each release.
+- Fixed download addresses on dl.breizhzion.com for the latest Windows and macOS archives, a
+  versioned copy of the Windows archives, and `latest.json`.
+- Windows executables are signed (Azure Trusted Signing).
+- Privacy policy (`PRIVACY.md`): no network connection, nothing collected, two key files written.
+- `publish-winget.yml`, to update the winget package once its first submission is accepted.
+
+### Changed
+
+- Linux binaries are static (musl) and run on any distribution, whatever its C library version.
+
 ### Fixed
 
 - Release workflow: only the archives are uploaded, not the staging directories, whose names

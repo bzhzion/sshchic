@@ -1,0 +1,29 @@
+# Maintainer: BREIZHZION <contact@breizhzion.com>
+#
+# Template. The package published on pacman.breizhzion.com is generated from it at each release
+# by scripts/preparer-pkgbuild.py, which replaces the `_pkgver=` line only. This file is never
+# built as is.
+#
+# The `source` URL is never downloaded by CI: the binary is taken from the amd64 .deb of the
+# release and put in the build directory under its exact name, hence `sha256sums=('SKIP')`.
+pkgname=sshchic-bin
+_pkgver=0.0.0
+# Hyphen removed, not replaced by `_`: for vercmp, `1.1.0beta.1` sorts before `1.1.0`, while
+# `1.1.0_beta.1` sorts after it. No effect on a stable version.
+pkgver=${_pkgver//-/}
+pkgrel=1
+pkgdesc="Vanity SSH keys, classic Ed25519 or post-quantum hybrid ML-DSA-44 + Ed25519"
+arch=('x86_64')
+url="https://github.com/bzhzion/sshchic"
+license=('LicenseRef-BZ-1.1')
+provides=('sshchic')
+conflicts=('sshchic')
+# Static (musl) binary: no runtime dependency.
+depends=()
+options=('!strip' '!debug')
+source=("sshchic::https://github.com/bzhzion/sshchic/releases/download/v${_pkgver}/sshchic-${_pkgver}-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/sshchic" "${pkgdir}/usr/bin/sshchic"
+}

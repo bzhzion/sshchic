@@ -11,9 +11,38 @@ ssh-mldsa44-ed25519 AAAAE3NzaC1tbGRzYTQ0LWVkMjU1MTkAAAVAutfEP8Wx...wff17d7CS8K7B
 
 ## Install
 
-Download the archive for your platform from the
-[releases](https://github.com/bzhzion/sshchic/releases) and check it against `SHA256SUMS`, or build
-from source with a recent stable Rust:
+**Windows** (once the package is accepted in the winget catalogue):
+
+```
+winget install Breizhzion.SSHChic
+```
+
+**Debian, Ubuntu** (amd64 and arm64):
+
+```sh
+sudo curl -fsSL https://apt.breizhzion.com/KEY.gpg -o /usr/share/keyrings/breizhzion.asc
+echo "deb [signed-by=/usr/share/keyrings/breizhzion.asc] https://apt.breizhzion.com stable main" \
+  | sudo tee /etc/apt/sources.list.d/breizhzion.list
+sudo apt update && sudo apt install sshchic
+```
+
+**Arch** (x86_64):
+
+```sh
+printf '\n[breizhzion]\nSigLevel = Required DatabaseRequired\nServer = https://pacman.breizhzion.com/$arch\n' \
+  | sudo tee -a /etc/pacman.conf
+curl -fsSL https://pacman.breizhzion.com/KEY.gpg | sudo pacman-key --add -
+sudo pacman-key --lsign-key apt@breizhzion.com
+sudo pacman -Syu sshchic-bin
+```
+
+**Direct download**: the archive for your platform from the
+[releases](https://github.com/bzhzion/sshchic/releases), to check against `SHA256SUMS`. The Linux
+binaries are static and run on any distribution. The latest Windows and macOS archives also have
+fixed addresses, such as `https://dl.breizhzion.com/sshchic/sshchic-windows-x64.zip` (see
+[latest.json](https://dl.breizhzion.com/sshchic/latest.json)).
+
+**From source**, with a recent stable Rust:
 
 ```
 cargo build --release --locked
@@ -119,6 +148,11 @@ repository continues it from v0.7.0. Compared with the last release of the old r
 - `--fingerprint` now uses the real OpenSSH fingerprint (SHA-256 of the key blob);
 - existing key files are never overwritten without `--force`, and private keys are created with
   mode 600 on Unix.
+
+## Privacy
+
+SSHChic makes no network connection and collects nothing. It writes the two key files and nothing
+else: see [PRIVACY.md](PRIVACY.md).
 
 ## License
 
