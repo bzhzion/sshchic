@@ -11,6 +11,19 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+### Added
+
+- `-p, --passphrase` and `--passphrase-env <VAR>`: the private key is written encrypted, in the
+  format `ssh-keygen` writes by default (`aes256-ctr`, key derived by `bcrypt` from the
+  passphrase and a random 16-byte salt). The passphrase is asked twice without echo before the
+  search starts, so a long search never waits for someone who left. `--kdf-rounds` sets the
+  bcrypt rounds (default 16, as `ssh-keygen -a`). Passphrases shorter than 5 characters are
+  refused, as `ssh-keygen` refuses them.
+- `tests/openssh-compat.sh` checks, for both key types against OpenSSH 10.6, that `ssh-keygen`
+  opens such a key with the passphrase, refuses a wrong or empty one, and that the decrypted key
+  signs for the public key. A wrong key derivation turns these checks red.
+- Without a passphrase, SSHChic now says that the private key is unencrypted and how to add one.
+
 ## [0.7.2] - 2026-12-07
 
 ### Changed

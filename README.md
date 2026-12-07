@@ -66,6 +66,9 @@ sshchic -r <REGEX> [options]
 | `--force` | Overwrite existing output files. Without it, SSHChic refuses to replace a key. |
 | `-C, --comment <TEXT>` | Key comment (default `sshchic`). |
 | `-j, --threads <N>` | Worker threads (default: all logical CPUs). |
+| `-p, --passphrase` | Protect the private key with a passphrase, asked twice without echo **before** the search starts. |
+| `--passphrase-env <VAR>` | Same, with the passphrase read from an environment variable, for scripts. |
+| `--kdf-rounds <N>` | bcrypt rounds for the passphrase, as `ssh-keygen -a` (default 16). |
 
 Examples:
 
@@ -76,8 +79,18 @@ sshchic -f -r '^cafe'                   # fingerprint starting with "cafe"
 sshchic --pq -o ~/.ssh/id_mldsa44_ed25519 -r 'Bzh$'
 ```
 
-The private key is written **without a passphrase**, readable by its owner only on Unix. Add a
-passphrase right away:
+With `--passphrase`, the private key file is the one `ssh-keygen` writes by default: the key
+encrypted with `aes256-ctr`, under a key derived from the passphrase by `bcrypt` (16 rounds,
+random salt). `ssh`, `ssh-add` and `ssh-keygen` open it as they open their own. The passphrase
+must be at least 5 characters, as `ssh-keygen` requires. It is never written anywhere, and there
+is no way to put it on the command line itself, where it would end up in the shell history.
+
+```
+sshchic --pq -p -r 'Bzh$'               # asks for the passphrase, then searches
+```
+
+Without `--passphrase` the private key is written unencrypted, readable by its owner only on
+Unix, and SSHChic says so. You can still add a passphrase later:
 
 ```
 ssh-keygen -p -f id_mldsa44_ed25519

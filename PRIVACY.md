@@ -27,7 +27,12 @@ It never overwrites an existing file unless you pass `--force`. With `--streamin
 nothing at all: it prints the public key and fingerprint of every match, and the private keys
 are discarded.
 
-The private key is not protected by a passphrase. Add one with `ssh-keygen -p -f <file>`.
+With `--passphrase` or `--passphrase-env`, the private key is encrypted with that passphrase
+before it is written. The passphrase is read from the terminal or from the environment variable
+you name, and the copies SSHChic makes of it are erased from memory once the key is written (an
+environment variable stays in the environment you set it in). It is never written
+to a file and never printed. Without either option, the private key is written unencrypted; add
+a passphrase later with `ssh-keygen -p -f <file>`.
 
 SSHChic reads no file, keeps no history, and writes no configuration or log.
 

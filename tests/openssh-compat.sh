@@ -97,6 +97,28 @@ else
   echo "  ok   a tampered key no longer signs for the original public key"
 fi
 
+echo "== keys written with a passphrase by sshchic"
+for kind in ed pq; do
+  flag=()
+  [ "$kind" = pq ] && flag=(--pq)
+  SSHCHIC_TEST_PASS='phrase de test' "$SSHCHIC" "${flag[@]}" -r 'A$' --passphrase-env SSHCHIC_TEST_PASS \
+    -o "$kind-pass" -C "compat-$kind-pass" -j 2 >/dev/null 2>&1
+  ours=$(cut -d' ' -f1,2 "$kind-pass.pub")
+  check "$kind: private key file mode is 600" same "$(stat -c %a "$kind-pass")" 600
+  check "$kind: ssh-keygen opens it with the passphrase" \
+    same "$ours" "$("$KEYGEN" -y -P 'phrase de test' -f "$kind-pass" 2>/dev/null | cut -d' ' -f1,2)"
+  check "$kind: ssh-keygen refuses a wrong passphrase" \
+    bash -c '! "$1" -y -P "phrase de tesT" -f "$2" >/dev/null 2>&1' _ "$KEYGEN" "$kind-pass"
+  check "$kind: ssh-keygen refuses no passphrase" \
+    bash -c '! "$1" -y -P "" -f "$2" >/dev/null 2>&1' _ "$KEYGEN" "$kind-pass"
+  # Removing the passphrase rewrites the file from what ssh-keygen decrypted: the clear key
+  # must then sign for the public key sshchic wrote.
+  cp "$kind-pass" "$kind-clear"
+  chmod 600 "$kind-clear"
+  "$KEYGEN" -p -P 'phrase de test' -N '' -f "$kind-clear" -q >/dev/null 2>&1 || true
+  check "$kind: decrypted key signs for the public key" verify_signature "$kind-clear" "$kind-pass.pub"
+done
+
 echo "== refusal to overwrite"
 if "$SSHCHIC" -r 'A$' -o ed-suffix >/dev/null 2>&1; then
   echo "  FAIL an existing key was overwritten without --force"

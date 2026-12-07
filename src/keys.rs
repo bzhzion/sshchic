@@ -160,11 +160,18 @@ impl Key {
         fingerprint_of_blob(&self.blob())
     }
 
-    /// Unencrypted private key in OpenSSH format (`openssh-key-v1`).
+    /// Private key in OpenSSH format (`openssh-key-v1`), unencrypted or protected by a passphrase.
     ///
     /// `check` is the 32-bit value OpenSSH repeats twice to detect a wrong passphrase; it should
-    /// be random. Add a passphrase afterwards with `ssh-keygen -p -f <file>`.
-    pub fn openssh_private_key(&self, comment: &str, check: u32) -> Zeroizing<String> {
+    /// be random. With `protection`, the file is what `ssh-keygen` writes by default: the private
+    /// section encrypted with `aes256-ctr` under a key derived by `bcrypt` (OpenBSD's
+    /// `bcrypt_pbkdf`) from the passphrase, the salt and the round count.
+    pub fn openssh_private_key(
+        &self,
+        comment: &str,
+        check: u32,
+        protection: Option<&Protection>,
+    ) -> Zeroizing<String> {
         let mut private = Zeroizing::new(Vec::new());
         private.extend_from_slice(&check.to_be_bytes());
         private.extend_from_slice(&check.to_be_bytes());
@@ -185,18 +192,32 @@ impl Key {
             }
         }
         put_string(&mut private, comment.as_bytes());
-        // Deterministic padding 1, 2, 3... up to the cipher block size (8 for "none").
+        // Deterministic padding 1, 2, 3... up to the cipher block size: 8 for "none", 16 for AES.
+        let block = if protection.is_some() { 16 } else { 8 };
         let mut pad = 1u8;
-        while private.len() % 8 != 0 {
+        while private.len() % block != 0 {
             private.push(pad);
             pad += 1;
         }
 
         let mut file = Zeroizing::new(Vec::new());
         file.extend_from_slice(b"openssh-key-v1\0");
-        put_string(&mut file, b"none"); // cipher
-        put_string(&mut file, b"none"); // kdf
-        put_string(&mut file, b""); // kdf options
+        match protection {
+            None => {
+                put_string(&mut file, b"none"); // cipher
+                put_string(&mut file, b"none"); // kdf
+                put_string(&mut file, b""); // kdf options
+            }
+            Some(p) => {
+                put_string(&mut file, b"aes256-ctr");
+                put_string(&mut file, b"bcrypt");
+                let mut options = Vec::with_capacity(4 + p.salt.len() + 4);
+                put_string(&mut options, &p.salt);
+                options.extend_from_slice(&p.rounds.to_be_bytes());
+                put_string(&mut file, &options);
+                p.encrypt(&mut private);
+            }
+        }
         file.extend_from_slice(&1u32.to_be_bytes()); // number of keys
         put_string(&mut file, &self.blob());
         put_string(&mut file, &private);
@@ -209,6 +230,61 @@ impl Key {
         }
         out.push_str("-----END OPENSSH PRIVATE KEY-----\n");
         out
+    }
+}
+
+/// Size of the bcrypt salt, as ssh-keygen draws it.
+pub const SALT_LEN: usize = 16;
+/// bcrypt rounds, ssh-keygen's default (`-a 16`).
+pub const DEFAULT_ROUNDS: u32 = 16;
+/// Shortest passphrase ssh-keygen accepts when it sets one.
+pub const MIN_PASSPHRASE_LEN: usize = 5;
+
+/// What protects a private key file: the passphrase, and the salt and round count that go in
+/// the clear in the file so the same key can be derived again.
+pub struct Protection {
+    passphrase: Zeroizing<String>,
+    salt: [u8; SALT_LEN],
+    rounds: u32,
+}
+
+impl Protection {
+    /// Refuses a passphrase shorter than ssh-keygen would accept.
+    pub fn new(
+        passphrase: Zeroizing<String>,
+        salt: [u8; SALT_LEN],
+        rounds: u32,
+    ) -> Result<Self, String> {
+        if passphrase.chars().count() < MIN_PASSPHRASE_LEN {
+            return Err(format!(
+                "passphrase too short, at least {MIN_PASSPHRASE_LEN} characters (as ssh-keygen requires)"
+            ));
+        }
+        if rounds == 0 {
+            return Err("bcrypt needs at least one round".into());
+        }
+        Ok(Self {
+            passphrase,
+            salt,
+            rounds,
+        })
+    }
+
+    /// Encrypts the private section in place: aes256-ctr, key and IV from bcrypt_pbkdf.
+    fn encrypt(&self, data: &mut [u8]) {
+        use aes::cipher::{KeyIvInit, StreamCipher};
+        let mut derived = Zeroizing::new([0u8; 48]);
+        bcrypt_pbkdf::bcrypt_pbkdf(
+            self.passphrase.as_bytes(),
+            &self.salt,
+            self.rounds,
+            &mut *derived,
+        )
+        .expect("bcrypt_pbkdf accepts any non-empty passphrase, salt and round count");
+        let mut cipher =
+            ctr::Ctr128BE::<aes::Aes256>::new_from_slices(&derived[..32], &derived[32..])
+                .expect("32-byte key and 16-byte IV");
+        cipher.apply_keystream(data);
     }
 }
 
@@ -312,7 +388,7 @@ mod tests {
     fn private_key_is_block_aligned() {
         for comment in ["", "a", "ab", "sshchic", "a longer comment for padding"] {
             let key = Key::ed25519(&[3u8; 32]);
-            let pem = key.openssh_private_key(comment, 0x1234_5678);
+            let pem = key.openssh_private_key(comment, 0x1234_5678, None);
             let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
             let raw = STANDARD.decode(body).unwrap();
             // magic(15) + 3 strings "none","none","" + u32 + string blob, then string private
@@ -322,5 +398,95 @@ mod tests {
             assert_eq!(private_len % 8, 0, "comment {comment:?}");
             assert_eq!(raw.len(), offset + 4 + private_len as usize);
         }
+    }
+
+    /// Reads `string` fields off the front of a buffer.
+    fn take_string<'a>(raw: &mut &'a [u8]) -> &'a [u8] {
+        let len = u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize;
+        let out = &raw[4..4 + len];
+        *raw = &raw[4 + len..];
+        out
+    }
+
+    fn decode_pem(pem: &str) -> Vec<u8> {
+        let body: String = pem.lines().filter(|l| !l.starts_with("-----")).collect();
+        STANDARD.decode(body).unwrap()
+    }
+
+    fn protection(passphrase: &str) -> Protection {
+        Protection::new(Zeroizing::new(passphrase.into()), [7u8; SALT_LEN], 4).unwrap()
+    }
+
+    // The header is what ssh-keygen reads to know how to open the file, and the private section
+    // must come back intact once decrypted with the right passphrase. Whether ssh-keygen itself
+    // agrees is proven in tests/openssh-compat.sh, against a real OpenSSH.
+    #[test]
+    fn encrypted_private_key_layout() {
+        for (key, comment) in [
+            (Key::ed25519(&[3u8; 32]), "c"),
+            (
+                Key::mldsa44_ed25519(&[4u8; 32], &mldsa44_public(&[4u8; 32]), &[5u8; 32]),
+                "a longer comment",
+            ),
+        ] {
+            let pem =
+                key.openssh_private_key(comment, 0xdead_beef, Some(&protection("phrase de test")));
+            let raw = decode_pem(&pem);
+            let mut r = &raw[15..];
+            assert_eq!(&raw[..15], b"openssh-key-v1\0");
+            assert_eq!(take_string(&mut r), b"aes256-ctr");
+            assert_eq!(take_string(&mut r), b"bcrypt");
+            let mut options = take_string(&mut r);
+            assert_eq!(take_string(&mut options), &[7u8; SALT_LEN]);
+            assert_eq!(options, &4u32.to_be_bytes());
+            assert_eq!(&r[..4], &1u32.to_be_bytes());
+            r = &r[4..];
+            assert_eq!(take_string(&mut r), key.blob().as_slice());
+            let mut private = take_string(&mut r).to_vec();
+            assert!(r.is_empty());
+            assert_eq!(private.len() % 16, 0, "AES block alignment");
+
+            // Encrypted: the check words are not readable as they are.
+            assert_ne!(
+                &private[..8],
+                &[0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef]
+            );
+            // CTR is its own inverse: the same passphrase gives the clear section back.
+            protection("phrase de test").encrypt(&mut private);
+            assert_eq!(
+                &private[..8],
+                &[0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xbe, 0xef]
+            );
+            assert!(
+                private
+                    .windows(comment.len())
+                    .any(|w| w == comment.as_bytes())
+            );
+        }
+    }
+
+    // A wrong passphrase must not give the check words back: that is how ssh-keygen tells it
+    // apart from the right one.
+    #[test]
+    fn wrong_passphrase_does_not_decrypt() {
+        let key = Key::ed25519(&[3u8; 32]);
+        let pem = key.openssh_private_key("c", 0xdead_beef, Some(&protection("phrase de test")));
+        let raw = decode_pem(&pem);
+        let mut r = &raw[15..];
+        for _ in 0..3 {
+            take_string(&mut r);
+        }
+        r = &r[4..];
+        take_string(&mut r);
+        let mut private = take_string(&mut r).to_vec();
+        protection("phrase de tesT").encrypt(&mut private);
+        assert_ne!(&private[..4], &private[4..8]);
+    }
+
+    #[test]
+    fn short_passphrase_and_zero_rounds_refused() {
+        assert!(Protection::new(Zeroizing::new("abcd".into()), [0; SALT_LEN], 16).is_err());
+        assert!(Protection::new(Zeroizing::new("abcde".into()), [0; SALT_LEN], 16).is_ok());
+        assert!(Protection::new(Zeroizing::new("abcdefgh".into()), [0; SALT_LEN], 0).is_err());
     }
 }

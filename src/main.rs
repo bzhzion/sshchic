@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// Vanity SSH key generator, classic (Ed25519) or post-quantum hybrid (ML-DSA-44 + Ed25519).
 #[derive(Parser, Clone)]
@@ -56,6 +57,21 @@ struct Args {
     /// Overwrite the output files if they already exist.
     #[arg(long)]
     force: bool,
+
+    /// Protect the private key with a passphrase, asked (twice, without echo) before the search
+    /// starts. The file is the one ssh-keygen writes: aes256-ctr, key derived by bcrypt.
+    #[arg(short = 'p', long, conflicts_with = "streaming")]
+    passphrase: bool,
+
+    /// Read the passphrase from this environment variable instead of asking, for scripts. Never
+    /// put a passphrase itself on the command line: it ends up in the shell history.
+    #[arg(long, value_name = "VAR", conflicts_with_all = ["streaming", "passphrase"])]
+    passphrase_env: Option<String>,
+
+    /// bcrypt rounds for --passphrase (ssh-keygen -a). More is slower to unlock, for you and for
+    /// anyone guessing.
+    #[arg(long, default_value_t = keys::DEFAULT_ROUNDS, value_name = "N")]
+    kdf_rounds: u32,
 
     /// Comment stored in the key.
     #[arg(short = 'C', long, default_value = "sshchic")]
@@ -102,6 +118,16 @@ fn main() {
                     path.display()
                 ));
             }
+        }
+    }
+
+    // Asked before the search, so a long search never stops to wait for someone who left.
+    let passphrase = Arc::new(read_passphrase(&args));
+    if let Some(p) = passphrase.as_ref() {
+        // Checked now with a throwaway salt, so a bad passphrase or round count fails here and
+        // not after the search.
+        if let Err(e) = keys::Protection::new(p.clone(), [0; keys::SALT_LEN], args.kdf_rounds) {
+            fail(&e);
         }
     }
 
@@ -159,6 +185,7 @@ fn main() {
         let args = args.clone();
         let output = output.clone();
         let public_output = public_output.clone();
+        let passphrase = passphrase.clone();
         handles.push(thread::spawn(move || {
             search.run(&shared, |key| {
                 if args.streaming {
@@ -171,7 +198,15 @@ fn main() {
                 shared.running.store(false, Ordering::SeqCst);
                 eprintln!();
                 print_match(&key, &args.comment, &shared);
-                if let Err(e) = save(&key, &args.comment, &output, &public_output, args.force) {
+                let protection = passphrase.as_ref().as_ref().map(|p| (p, args.kdf_rounds));
+                if let Err(e) = save(
+                    &key,
+                    &args.comment,
+                    &output,
+                    &public_output,
+                    args.force,
+                    protection,
+                ) {
                     fail(&format!("cannot write the key: {e}"));
                 }
                 eprintln!(
@@ -180,6 +215,12 @@ fn main() {
                     output.display(),
                     public_output.display()
                 );
+                if passphrase.is_none() {
+                    eprintln!(
+                        "The private key has no passphrase. Add one with: ssh-keygen -p -f {}",
+                        output.display()
+                    );
+                }
                 false
             });
         }));
@@ -229,19 +270,58 @@ fn print_match(key: &keys::Key, comment: &str, shared: &Shared) {
     println!("SHA256:{}", key.fingerprint());
 }
 
+/// The passphrase asked for, if any: from the named variable, or typed twice without echo.
+fn read_passphrase(args: &Args) -> Option<Zeroizing<String>> {
+    if let Some(var) = &args.passphrase_env {
+        return match std::env::var(var) {
+            Ok(v) if !v.is_empty() => Some(Zeroizing::new(v)),
+            _ => fail(&format!(
+                "--passphrase-env {var}: the variable is unset or empty"
+            )),
+        };
+    }
+    if !args.passphrase {
+        return None;
+    }
+    let first = Zeroizing::new(
+        rpassword::prompt_password("Passphrase: ")
+            .unwrap_or_else(|e| fail(&format!("cannot read the passphrase: {e}"))),
+    );
+    let second = Zeroizing::new(
+        rpassword::prompt_password("Same passphrase again: ")
+            .unwrap_or_else(|e| fail(&format!("cannot read the passphrase: {e}"))),
+    );
+    if *first != *second {
+        fail("the two passphrases differ");
+    }
+    Some(first)
+}
+
 fn save(
     key: &keys::Key,
     comment: &str,
     private_path: &Path,
     public_path: &Path,
     force: bool,
+    protection: Option<(&Zeroizing<String>, u32)>,
 ) -> io::Result<()> {
     let check = u32::from_ne_bytes({
         let mut b = [0u8; 4];
         getrandom::fill(&mut b).map_err(io::Error::other)?;
         b
     });
-    let private = key.openssh_private_key(comment, check);
+    let protection = match protection {
+        None => None,
+        Some((passphrase, rounds)) => {
+            let mut salt = [0u8; keys::SALT_LEN];
+            getrandom::fill(&mut salt).map_err(io::Error::other)?;
+            Some(
+                keys::Protection::new(passphrase.clone(), salt, rounds)
+                    .map_err(io::Error::other)?,
+            )
+        }
+    };
+    let private = key.openssh_private_key(comment, check, protection.as_ref());
     write_private(private_path, private.as_bytes(), force)?;
     fs::write(public_path, key.authorized_key(comment))?;
     Ok(())
