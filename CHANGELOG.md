@@ -11,6 +11,11 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Release workflow: the static-binary check matches what `file` prints for a static executable
+  (`statically linked`) as well as for a static PIE.
+
 ## [0.7.1] - 2026-12-07
 
 ### Added
