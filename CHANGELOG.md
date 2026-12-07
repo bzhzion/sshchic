@@ -11,6 +11,8 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-07
+
 ### Changed
 
 - The Windows archives hold `sshchic.exe` and the documents at their root, without a
