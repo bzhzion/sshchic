@@ -1,0 +1,28 @@
+[package]
+name = "sshchic"
+# The real version lives in git tags only; the release workflow patches this field at tag time.
+version = "0.0.0"
+edition = "2024"
+description = "Vanity SSH key generator, classic Ed25519 or post-quantum hybrid ML-DSA-44 + Ed25519"
+license-file = "LICENSE.md"
+repository = "https://github.com/bzhzion/sshchic"
+readme = "README.md"
+publish = false
+
+[dependencies]
+base64 = "0.23.1"
+clap = { version = "4.6.10", features = ["derive"] }
+colored = "3.1.1"
+ctrlc = "3.5.4"
+ed25519-dalek = "3.0.0"
+getrandom = "0.4.4"
+ml-dsa = "0.1.2"
+rand_chacha = "0.10.0"
+rand_core = "0.10.1"
+regex = "1.13.2"
+sha2 = "0.11.3"
+zeroize = "1.9.2"
+
+[profile.release]
+lto = true
+codegen-units = 1

@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Versions live in git tags only. `Cargo.toml` keeps `0.0.0` and is patched by CI at tag time.
+Releases up to v0.6.0 were published from `painteau/SSHChic`, now archived; this repository
+continues from v0.7.0.
+
+## [Unreleased]
+
+### Added
+
+- Post-quantum hybrid keys: `--type mldsa44-ed25519` (or `--pq`) generates
+  `ssh-mldsa44-ed25519` keys, usable with OpenSSH 10.6 or later.
+- Fast hybrid search: for patterns anchored at the end, and for fingerprints, one ML-DSA key is
+  kept across many attempts while only the Ed25519 half changes, at about 94% of the Ed25519
+  speed.
+- `--output`, `--force`, `--comment` and `--threads` options.
+- Unit tests against the RFC 8032 Ed25519 vector and the composite draft key expansion vector.
+- CI job that builds `ssh-keygen` from OpenSSH 10.6p2 and checks every key type and search mode
+  against it (`tests/openssh-compat.sh`).
+
+### Changed
+
+- The pattern is matched against the base64 part of the public key only, no longer against the
+  whole line, whose comment could match by itself.
+- Releases are built and published only from a `vX.Y.Z` tag, no longer on every push to `main`.
+- License: BZ-1.1 (BREIZHZION Personal Use License) instead of MIT.
+
+### Fixed
+
+- `--fingerprint` hashed the raw 32-byte key instead of the key blob, so neither the pattern nor
+  the printed `SHA256:` value matched what `ssh-keygen -l` shows.
+- An existing `id_ed25519` in the current directory was silently overwritten.
+- Private keys were written with default permissions, which `ssh` rejects on Unix; they are now
+  created with mode 600.
+- Two threads matching at the same time could both write the key files.
+- The private key check bytes were a fixed value; they are now random, as OpenSSH does.

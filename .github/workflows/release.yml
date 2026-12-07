@@ -1,0 +1,172 @@
+name: Release
+
+# Publishes binaries on a vX.Y.Z tag, and only then. The version comes from the tag: Cargo.toml
+# keeps 0.0.0 in git and is patched here before building.
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)publish, e.g. v0.7.0'
+        required: true
+        type: string
+
+# One release run at a time: two overlapping runs would race on the same GitHub release.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Read version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$GITHUB_REF_NAME}"
+          if ! echo "$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::'$TAG' is not a vX.Y.Z tag"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-latest,    target: x86_64-unknown-linux-gnu,  name: linux-x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, name: linux-aarch64 }
+          - { os: macos-latest,     target: aarch64-apple-darwin,      name: macos-aarch64 }
+          - { os: macos-latest,     target: x86_64-apple-darwin,       name: macos-x86_64 }
+          - { os: windows-latest,   target: x86_64-pc-windows-msvc,    name: windows-x86_64 }
+          - { os: windows-latest,   target: aarch64-pc-windows-msvc,   name: windows-aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Patch version from the tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # perl is present on the Linux, macOS and Windows (Git Bash) runners; python3 is not
+          # guaranteed on Windows.
+          for f in Cargo.toml Cargo.lock; do
+            n=$(perl -0ne 'my $c = () = /^(?:name = "sshchic"\x0A)?version = "0\.0\.0"$/mg; print $c' "$f")
+            [ "$n" -ge 1 ] || { echo "::error::$f: no 0.0.0 version to patch"; exit 1; }
+          done
+          perl -0pi -e 's/^version = "0\.0\.0"$/version = "$ENV{VERSION}"/m' Cargo.toml
+          perl -0pi -e 's/^(name = "sshchic"\x0A)version = "0\.0\.0"$/$1version = "$ENV{VERSION}"/m' Cargo.lock
+          grep -qx "version = \"$VERSION\"" Cargo.toml
+          perl -0ne 'exit(/^name = "sshchic"\x0Aversion = "\Q$ENV{VERSION}\E"$/m ? 0 : 1)' Cargo.lock
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Check the binary reports the tag version
+        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-apple-darwin' || matrix.target == 'x86_64-pc-windows-msvc'
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT=$("target/${{ matrix.target }}/release/sshchic" --version)
+          echo "$OUT"
+          [ "$OUT" = "sshchic $VERSION" ]
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          DIR="sshchic-${{ needs.version.outputs.version }}-${{ matrix.name }}"
+          mkdir "$DIR"
+          cp README.md LICENSE.md CHANGELOG.md "$DIR/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp "target/${{ matrix.target }}/release/sshchic.exe" "$DIR/"
+            7z a "$DIR.zip" "$DIR" > /dev/null
+          else
+            cp "target/${{ matrix.target }}/release/sshchic" "$DIR/"
+            tar czf "$DIR.tar.gz" "$DIR"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: sshchic-*.*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section for $VERSION"
+            exit 1
+          fi
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum sshchic-* > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" dist/* --title "SSHChic $TAG" --notes-file notes.md --verify-tag
+          fi
