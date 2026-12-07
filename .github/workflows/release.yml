@@ -174,7 +174,12 @@ jobs:
           cp README.md LICENSE.md CHANGELOG.md PRIVACY.md "$DIR/"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${{ matrix.target }}/release/sshchic.exe" "$DIR/"
-            7z a "$DIR.zip" "$DIR" > /dev/null
+            # Files at the root of the zip, no versioned folder: the winget manifest names the
+            # path of sshchic.exe inside the archive, and `wingetcreate update` keeps that path
+            # from one version to the next. A folder carrying the version would break every
+            # automatic update.
+            (cd "$DIR" && 7z a "../$DIR.zip" ./* > /dev/null)
+            7z l -slt "$DIR.zip" | tr -d '\r' | grep -qx 'Path = sshchic.exe' || { echo "::error::sshchic.exe is not at the root of $DIR.zip"; exit 1; }
           else
             cp "target/${{ matrix.target }}/release/sshchic" "$DIR/"
             tar czf "$DIR.tar.gz" "$DIR"

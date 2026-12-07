@@ -11,6 +11,12 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+### Changed
+
+- The Windows archives hold `sshchic.exe` and the documents at their root, without a
+  versioned folder, so the winget package can name a path that does not change between
+  versions.
+
 ### Fixed
 
 - Release workflow: the static-binary check matches what `file` prints for a static executable
