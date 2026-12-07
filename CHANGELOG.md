@@ -11,6 +11,11 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Release workflow: only the archives are uploaded, not the staging directories, whose names
+  also matched the upload pattern and broke the checksum step.
+
 ## [0.7.0] - 2026-12-07
 
 ### Added

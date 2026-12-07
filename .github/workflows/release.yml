@@ -117,7 +117,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: sshchic-*.*
+          # The archives only: the staging directory also matches sshchic-*.* (the version
+          # has dots), and a directory in dist/ breaks the checksum step.
+          path: |
+            sshchic-*.tar.gz
+            sshchic-*.zip
           if-no-files-found: error
 
   publish:
