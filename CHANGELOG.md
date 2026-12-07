@@ -11,6 +11,8 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-07
+
 ### Added
 
 - `-p, --passphrase` and `--passphrase-env <VAR>`: the private key is written encrypted, in the
