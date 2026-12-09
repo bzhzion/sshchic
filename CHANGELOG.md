@@ -11,6 +11,13 @@ continues from v0.7.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- Run with no argument at all, SSHChic printed a missing `--regex` error and exited with 2. It now
+  prints its help and an example and exits with 0. Package managers start a program once without
+  arguments to check that it runs; winget flagged the 0.7.2 submission
+  (`Validation-Executable-Error`). Any argument still goes through the normal checks.
+
 ### Changed
 
 - Release workflow: both macOS binaries are built by one job, the Intel one cross-compiled on

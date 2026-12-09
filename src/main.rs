@@ -6,7 +6,7 @@
 mod keys;
 mod search;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use colored::Colorize;
 use keys::KeyType;
 use regex::Regex;
@@ -83,6 +83,17 @@ struct Args {
 }
 
 fn main() {
+    // Run with no argument at all (a double click, a package manager checking that the program
+    // starts), SSHChic explains itself and exits successfully instead of failing on the missing
+    // --regex. Any argument, even a wrong one, still goes through the normal checks.
+    if std::env::args_os().len() <= 1 {
+        let mut command = Args::command();
+        if command.print_help().is_err() {
+            std::process::exit(1);
+        }
+        println!("\n\nExample: sshchic --regex 'cafe$'");
+        return;
+    }
     let args = Args::parse();
     let key_type = if args.pq {
         KeyType::MlDsa44Ed25519
